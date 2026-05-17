@@ -52,6 +52,8 @@ Scartate:
 
 Conseguenza ammessa: esiste una finestra in cui un'edizione è pubblicata ma non ancora ricercabile. È innocua (la ricerca è additiva, nessuno si aspetta indicizzazione istantanea). Non introdurre complessità per chiuderla.
 
+**Runtime dello step — DECISO (orchestratore Paolo, 17/05/2026), dentro la cornice B.** L'estrazione NON gira nella Edge Function Deno (memoria ~150MB, l'estrazione consuma ~130MB su PDF 110MB → al limite, OOM su PDF più grossi: misurato, non ipotizzato). Gira in una **route Next.js** (`/api/ingestion/extract-text`, memoria Node 1GB+); la Edge Function `ingest-edition` la invoca via fetch dentro `EdgeRuntime.waitUntil` (pattern async di B preservato: step separato, non sul percorso critico Heyzine). Questo è B portato un livello più in fondo — stesso principio (operazione pesante fuori dal runtime risicato), non un'opzione diversa. Libreria estrazione confermata: **`pdfjs-dist` (legacy build)** — validata su PDF reale pilota (112 pagine, 7,5s, testo pulito, 4 pagine vuote legittime = pubblicità). Warning `standardFontDataUrl` da risolvere in produzione configurando lo standard font path di pdfjs-dist.
+
 ### 3.2 NODO APERTO (unico) — libreria di estrazione testo
 
 > Regola progetto #32: nodo non risolto → l'agente propone e attende orchestratore, non sceglie.
@@ -84,7 +86,17 @@ Note:
 - `editions` resta invariato. Nessuna modifica a `subscriptions`/`publications`.
 
 ### RLS — punto critico, non negoziabile
-`edition_pages_text` deve avere RLS che **riusa la stessa logica di entitlement già attiva su `editions`**. Un utente non deve poter cercare (e quindi inferire contenuti) dentro edizioni a cui non ha diritto. Pattern: policy che fa join su `editions` e applica lo stesso predicato della RLS esistente. NON reinventare la regola di accesso: agganciarsi a quella in essere (decisione architettura "RLS fa il filtro entitlement, niente codice custom"). Se la regola di visibilità pubblica edicola (vista `public_editions`, `is_published AND processing_status='ready'`) e quella entitlement divergono, **segnalare il conflitto** prima di scrivere la policy.
+`edition_pages_text` deve avere RLS che **riusa la stessa logica di entitlement già attiva su `editions`**. Un utente non deve poter cercare (e quindi inferire contenuti) dentro edizioni a cui non ha diritto. Pattern: policy che fa join su `editions` e applica lo stesso predicato della RLS esistente. NON reinventare la regola di accesso: agganciarsi a quella in essere (decisione architettura "RLS fa il filtro entitlement, niente codice custom").
+
+### Visibilità anonima — DECISO (orchestratore Paolo, 17/05/2026)
+Conflitto emerso in implementazione e segnalato correttamente (#32): `editions` non ha policy per utenti anonimi → senza intervento la ricerca anonima dà 0 risultati, ma §5/§8 richiedono che il non-loggato veda "ciò che è pubblicamente visibile in edicola".
+
+**Regola decisa — modello a due livelli:**
+- **Utente entitled (loggato + subscription sulla testata):** risultato completo = testata + data + pagina + **snippet con termine evidenziato** + link alla pagina edizione. Comportamento pieno via RLS entitlement.
+- **Utente anonimo / non entitled:** risultato **SENZA snippet** = solo testata + data + numero pagina + link alla pagina edizione (che poi colpisce il paywall esistente, Sprint 05). L'edizione deve essere `is_published AND processing_status='ready'` (stessa regola della vista `public_editions`).
+- Lo **snippet (`ts_headline`, contenuto dell'articolo) NON è mai esposto all'anonimo.** Il puntatore (testata/data/pagina) sì: non rivela più di quanto l'edicola pubblica già espone con la copertina; è gancio di acquisizione, non contenuto.
+
+Implementazione: serve una policy che dia all'anonimo visibilità delle **righe** di edizioni pubblicate, MA l'API (§5) deve **omettere il campo `snippet` dalla risposta quando l'utente non è entitled per quella specifica edizione**. Il taglio dello snippet è responsabilità dell'API server-side in funzione del contesto utente/entitlement, non solo della RLS (la RLS regola la visibilità della riga; lo snippet è un campo che l'API decide se popolare). Verificare entrambi i percorsi nei criteri di accettazione (§9.4).
 
 ---
 
@@ -153,9 +165,12 @@ Regole:
 ## 9. CRITERI DI ACCETTAZIONE (verifica orchestratore su staging — #48)
 
 1. Migration applicata, `edition_pages_text` esiste con RLS attiva e policy agganciata all'entitlement di `editions`.
-2. Backfill eseguito sulle 5 testate pilota: ogni edizione `ready` con PDF testuale ha righe pagina; edizioni senza testo loggate, non fallite.
-3. `GET /api/search?q=...` restituisce risultati con snippet e link corretti.
-4. **Test entitlement**: utente `test1@studiocesareo.it` (sub su tutte) trova risultati su tutte le testate pilota; un utente senza sub NON ottiene risultati su testate non sue (solo ciò che è pubblicamente visibile). Verificato a DB + da UI.
+2. Backfill eseguito sulle edizioni con PDF reale in Storage `editions-pdf`: ogni edizione `ready` con PDF testuale ha righe pagina; pagine senza testo loggate, non fallite. NB realtà pilota: a oggi un solo PDF in storage (giornale-di-lecco/2026-05-16). Il backfill deve girare correttamente su quello; le altre testate pilota non hanno PDF sorgente ricaricabile (vedi nota allineamento, non è un difetto dello sprint).
+3. `GET /api/search?q=...` restituisce risultati con link corretti; snippet presente solo per utente entitled (vedi §9.4).
+4. **Test visibilità a due livelli** (verificato a DB + da UI):
+   a. utente `test1@studiocesareo.it` (sub su tutte) → risultati su tutte le testate pilota **con snippet** evidenziato.
+   b. utente senza sub su una testata → NON vede snippet di quella testata; al massimo vede testata+data+pagina se l'edizione è pubblicata.
+   c. utente **anonimo** (non loggato) → trova edizioni `is_published AND ready` come testata+data+pagina+link, **MAI lo snippet**. Il link porta al paywall esistente (Sprint 05).
 5. UI di ricerca raggiungibile dall'edicola, risultato cliccabile porta alla pagina edizione esistente.
 6. Ri-eseguire il backfill non duplica righe (idempotenza).
 7. Nessuna regressione su edicola, pagina edizione, embed Heyzine, auth (Sprint 05/05x/07 invariati).
@@ -177,7 +192,7 @@ Regole:
 ## 11. NOTA DI PROCESSO PER L'AGENTE
 
 - §3.1 architettura **DECISA = Opzione B** (step separato post-ingestione). Implementare B, non re-aprire il confronto A/B/C.
-- §3.2 unico nodo aperto = **libreria di estrazione testo**: validare su PDF reale pilota, riportare, attendere orchestratore. Non scegliere a priori. (#32)
+- §3.2 libreria CHIUSA = pdfjs-dist (legacy), validata su PDF reale pilota. Nessun nodo aperto residuo.
 - Non auto-dichiarare "done": la verifica è dell'orchestratore contro i §9 su staging. (#48)
 - Numero migration: verificare l'ultimo applicato sul progetto Supabase `editorkit-prod`, non assumere. Esiste un disallineamento noto repo↔DB sulle migration 005/006/007: leggere il parking lot del workspace prima di numerare.
 - Brand pubblico = FlipKit (UI), interno = editorkit (repo/Supabase/path). Decisione #29.
@@ -185,4 +200,4 @@ Regole:
 
 ---
 
-*Spec P1 v2 — 17 maggio 2026 — ricerca full-text archivio. §3 architettura sciolta su Opzione B (step separato post-ingestione, decisione orchestratore Paolo); unico nodo aperto residuo = libreria estrazione testo da validare su PDF reale. Origine: backend-surface VNP v0.6 capability P1.*
+*Spec P1 v3 — 17 maggio 2026 — ricerca full-text archivio. §3 chiusa: Opzione B + runtime route Next.js + libreria pdfjs-dist validata su PDF reale. Visibilità anonima decisa (modello 2 livelli, snippet solo per entitled). Backend Kimi consegnato (commit 3f21b70), in verifica orchestratore su staging. Origine: backend-surface VNP v0.6 capability P1.*
